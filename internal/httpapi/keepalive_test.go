@@ -8,8 +8,84 @@ import (
 	"time"
 
 	"yyb_go/internal/protocol"
+	"yyb_go/internal/qbbrowser"
 	"yyb_go/internal/store"
 )
+
+func TestQQStandaloneBackgroundRefreshPersistsNativeTokens(t *testing.T) {
+	app := newKeepAliveTestApp(t)
+	defer app.Close()
+	ctx := context.Background()
+	acc := insertKeepAliveTestAccount(t, app, "qbbrowser:synthetic", time.Now().Add(time.Minute))
+	creds := protocol.CredentialsFromMap(acc.Credentials)
+	creds.Provider = "qbbrowser"
+	creds.QBBrowser = qbbrowser.Credentials{OpenID: "synthetic", QBAccessToken: creds.AccessToken, WXRefreshToken: creds.RefreshToken}
+	if err := app.db.SetAccountCredential(ctx, acc.ID, acc.LoginBuffer, creds.ToMap()); err != nil {
+		t.Fatal(err)
+	}
+	acc, _ = app.db.GetAccount(ctx, acc.ID)
+	calls := 0
+	app.refreshCredentials = func(_ context.Context, c protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		calls++
+		c.AccessToken = "new-access"
+		c.RefreshToken = "new-refresh"
+		c.QBBrowser.QBAccessToken = c.AccessToken
+		c.QBBrowser.WXRefreshToken = c.RefreshToken
+		c.ExpiresAt = time.Now().Add(2 * time.Hour).Unix()
+		c.ExpiresIn = 7200
+		c.ExpirySource = "upstream"
+		return c, nil
+	}
+	app.fetchLoginBuffer = func(context.Context, protocol.LoginBufferCredentials) (string, error) {
+		t.Fatal("QQ background refresh fetched a business ticket")
+		return "", nil
+	}
+	if status, renewed, err := app.refreshAccount(ctx, acc, false); err != nil || !renewed || status != "alive" {
+		t.Fatalf("QQ background refresh: %s %v %v", status, renewed, err)
+	}
+	saved, _ := app.db.GetAccount(ctx, acc.ID)
+	next := protocol.CredentialsFromMap(saved.Credentials)
+	if calls != 1 || next.QBBrowser.WXRefreshToken != "new-refresh" || next.QBBrowser.QBAccessToken != "new-access" || next.ExpiresIn != 7200 || saved.LoginBuffer != acc.LoginBuffer {
+		t.Fatal("native refresh result not persisted independently of ticket")
+	}
+	if _, renewed, err := app.refreshAccount(ctx, saved, false); err != nil || renewed || calls != 1 {
+		t.Fatal("fresh QQ credential repeatedly renewed")
+	}
+	next.ExpiresAt = 0
+	if credentialsDueForRefresh(next, time.Now(), time.Hour) {
+		t.Fatal("unknown QQ lifetime schedules speculative renewal")
+	}
+}
+
+func TestNonRenewableChannelsNeverRecordRenewal(t *testing.T) {
+	for _, provider := range []string{"qbbrowser", "ldplayer"} {
+		t.Run(provider, func(t *testing.T) {
+			app := newKeepAliveTestApp(t)
+			defer app.Close()
+			ctx := context.Background()
+			acc := insertKeepAliveTestAccount(t, app, "synthetic-"+provider, time.Now().Add(-time.Hour))
+			acc.Credentials["provider"] = provider
+			if err := app.db.SetAccountCredential(ctx, acc.ID, acc.LoginBuffer, acc.Credentials); err != nil {
+				t.Fatal(err)
+			}
+			acc, _ = app.db.GetAccount(ctx, acc.ID)
+			app.refreshCredentials = func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+				t.Fatal("unsupported renewal called")
+				return protocol.LoginBufferCredentials{}, nil
+			}
+			for _, force := range []bool{false, true} {
+				status, renewed, err := app.refreshAccount(ctx, acc, force)
+				if status != "alive" || renewed || force && !errors.Is(err, protocol.ErrCredentialRenewalUnsupported) || !force && err != nil {
+					t.Fatalf("force=%t status=%s renewed=%t err=%v", force, status, renewed, err)
+				}
+			}
+			got, _ := app.db.GetAccount(ctx, acc.ID)
+			if !got.SameAuthorization(acc) {
+				t.Fatal("unsupported renewal changed stored authorization")
+			}
+		})
+	}
+}
 
 func TestRefreshAccountRenewsDueCredentials(t *testing.T) {
 	app := newKeepAliveTestApp(t)
@@ -17,12 +93,12 @@ func TestRefreshAccountRenewsDueCredentials(t *testing.T) {
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-due", time.Now().Add(10*time.Minute))
 	calls := 0
-	app.refreshLoginBuffer = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
+	app.refreshCredentials = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
 		calls++
 		creds.AccessToken = "access-new"
 		creds.RefreshToken = "refresh-new"
 		creds.ExpiresAt = time.Now().Add(2 * time.Hour).Unix()
-		return protocol.LoginBufferResult{LoginBuffer: "buffer-new", Credentials: creds, Refreshed: true}, nil
+		return creds, nil
 	}
 
 	status, refreshed, err := app.refreshAccount(context.Background(), acc, false)
@@ -36,7 +112,7 @@ func TestRefreshAccountRenewsDueCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAccount() error = %v", err)
 	}
-	if updated.LoginBuffer != "buffer-new" || updated.Credentials["accesstoken"] != "access-new" || updated.Credentials["refreshtoken"] != "refresh-new" {
+	if updated.LoginBuffer != "buffer-old" || updated.Credentials["accesstoken"] != "access-new" || updated.Credentials["refreshtoken"] != "refresh-new" {
 		t.Fatalf("updated credentials = %#v, login buffer = %q", updated.Credentials, updated.LoginBuffer)
 	}
 	if observed, ok := updated.Credentials["refresh_token_observed_at"]; ok && protocol.CredentialsFromMap(map[string]any{"refresh_token_observed_at": observed}).RefreshTokenObservedAt != 0 {
@@ -50,10 +126,10 @@ func TestRefreshingOneLegacyAccountDoesNotBackfillAnother(t *testing.T) {
 
 	first := insertKeepAliveTestAccount(t, app, "openid-legacy-first", time.Now().Add(10*time.Minute))
 	second := insertKeepAliveTestAccount(t, app, "openid-legacy-second", time.Now().Add(10*time.Minute))
-	app.refreshLoginBuffer = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
+	app.refreshCredentials = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
 		creds.AccessToken = "access-refreshed"
 		creds.ExpiresAt = time.Now().Add(2 * time.Hour).Unix()
-		return protocol.LoginBufferResult{LoginBuffer: "buffer-refreshed", Credentials: creds, Refreshed: true}, nil
+		return creds, nil
 	}
 
 	if _, _, err := app.refreshAccount(context.Background(), first, false); err != nil {
@@ -74,9 +150,9 @@ func TestRefreshAccountSkipsFreshCredentials(t *testing.T) {
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-fresh", time.Now().Add(2*time.Hour))
 	calls := 0
-	app.refreshLoginBuffer = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
+	app.refreshCredentials = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
 		calls++
-		return protocol.LoginBufferResult{}, nil
+		return protocol.LoginBufferCredentials{}, nil
 	}
 
 	status, refreshed, err := app.refreshAccount(context.Background(), acc, false)
@@ -114,14 +190,14 @@ func TestRefreshAccountRetriesAfterFailure(t *testing.T) {
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-retry", time.Now().Add(10*time.Minute))
 	calls := 0
-	app.refreshLoginBuffer = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
+	app.refreshCredentials = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
 		calls++
 		if calls == 1 {
-			return protocol.LoginBufferResult{}, errors.New("temporary failure")
+			return protocol.LoginBufferCredentials{}, errors.New("temporary failure")
 		}
 		creds.AccessToken = "access-recovered"
 		creds.ExpiresAt = time.Now().Add(2 * time.Hour).Unix()
-		return protocol.LoginBufferResult{LoginBuffer: "buffer-recovered", Credentials: creds, Refreshed: true}, nil
+		return creds, nil
 	}
 
 	status, _, err := app.refreshAccount(context.Background(), acc, false)
@@ -162,9 +238,9 @@ func TestManualLivenessCheckDoesNotRotateFreshCredentials(t *testing.T) {
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-manual-fresh", time.Now().Add(2*time.Hour))
 	calls := 0
-	app.refreshLoginBuffer = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
+	app.refreshCredentials = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
 		calls++
-		return protocol.LoginBufferResult{}, errors.New("should not refresh fresh credentials")
+		return protocol.LoginBufferCredentials{}, errors.New("should not refresh fresh credentials")
 	}
 
 	status, err := app.refreshLiveness(context.Background(), acc)
@@ -178,8 +254,8 @@ func TestForcedTransientRefreshFailureDoesNotExpireFreshAccount(t *testing.T) {
 	defer app.Close()
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-force-transient", time.Now().Add(2*time.Hour))
-	app.refreshLoginBuffer = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
-		return protocol.LoginBufferResult{}, errors.New("proxy connection timed out")
+	app.refreshCredentials = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		return protocol.LoginBufferCredentials{}, errors.New("proxy connection timed out")
 	}
 
 	status, refreshed, err := app.refreshAccount(context.Background(), acc, true)
@@ -197,8 +273,8 @@ func TestTransientRefreshFailureAfterAccessExpiryRemainsRetryable(t *testing.T) 
 	defer app.Close()
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-expired-access", time.Now().Add(-time.Minute))
-	app.refreshLoginBuffer = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
-		return protocol.LoginBufferResult{}, errors.New("proxy API temporarily unavailable")
+	app.refreshCredentials = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		return protocol.LoginBufferCredentials{}, errors.New("proxy API temporarily unavailable")
 	}
 
 	status, refreshed, err := app.refreshAccount(context.Background(), acc, false)
@@ -216,8 +292,8 @@ func TestDefinitiveRefreshRejectionExpiresAccount(t *testing.T) {
 	defer app.Close()
 
 	acc := insertKeepAliveTestAccount(t, app, "openid-refresh-rejected", time.Now().Add(2*time.Hour))
-	app.refreshLoginBuffer = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
-		return protocol.LoginBufferResult{}, &protocol.RefreshRejectedError{Code: 401, Message: "refresh token expired"}
+	app.refreshCredentials = func(_ context.Context, _ protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		return protocol.LoginBufferCredentials{}, &protocol.RefreshRejectedError{Code: 401, Message: "refresh token expired"}
 	}
 
 	status, refreshed, err := app.refreshAccount(context.Background(), acc, true)
@@ -265,14 +341,14 @@ func TestAccessTokenRejectionCanRecoverWithoutRescan(t *testing.T) {
 	defer app.Close()
 	acc := insertKeepAliveTestAccount(t, app, "openid-access-retry", time.Now().Add(-time.Minute))
 	calls := 0
-	app.refreshLoginBuffer = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferResult, error) {
+	app.refreshCredentials = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
 		calls++
 		if calls == 1 {
-			return protocol.LoginBufferResult{}, &protocol.RefreshRejectedError{Code: -109, Message: "access_token expired"}
+			return protocol.LoginBufferCredentials{}, &protocol.RefreshRejectedError{Code: -109, Message: "access_token expired"}
 		}
 		creds.AccessToken = "access-recovered"
 		creds.ExpiresAt = time.Now().Add(2 * time.Hour).Unix()
-		return protocol.LoginBufferResult{LoginBuffer: "buffer-recovered", Credentials: creds, Refreshed: true}, nil
+		return creds, nil
 	}
 	status, refreshed, err := app.refreshAccount(context.Background(), acc, false)
 	if err == nil || refreshed || status != "unknown" {
@@ -292,6 +368,50 @@ func TestTencent42007ExpiresAccount(t *testing.T) {
 	err := &protocol.RefreshRejectedError{Code: -109, Message: "WXRefresh go error, code: 42007, msg access_token and refresh_token exception"}
 	if !definitiveCredentialFailure(err) {
 		t.Fatal("42007 refresh token rejection should require a rescan")
+	}
+}
+
+func TestCredentialFailureChecksEveryJoinedCause(t *testing.T) {
+	ambiguous := &protocol.RefreshRejectedError{Code: -109, Operation: "refresh_token", Message: "RC_PARAMS_INVALID"}
+	rejected := &protocol.RefreshRejectedError{Code: -109, Operation: "check_login", Message: "error 42007 | 42007"}
+	for _, failure := range []error{
+		fmt.Errorf("%w; check login: %w", ambiguous, rejected),
+		fmt.Errorf("recovery: %w", errors.Join(ambiguous, fmt.Errorf("check login: %w", rejected))),
+		errors.Join(ambiguous, &protocol.LoginBufferRejectedError{Code: 40188, Message: "invalid scope"}),
+	} {
+		if !definitiveCredentialFailure(failure) {
+			t.Fatalf("explicit rejection hidden by earlier ambiguous failure: %v", failure)
+		}
+	}
+	for _, failure := range []error{
+		errors.Join(ambiguous, context.DeadlineExceeded),
+		errors.Join(ambiguous, errors.New("proxy error 42007, refresh_token expired")),
+		errors.Join(ambiguous, &protocol.RefreshRejectedError{Code: -109, Message: "access_token expired"}),
+	} {
+		if definitiveCredentialFailure(failure) {
+			t.Fatalf("retryable joined failure expired an account: %v", failure)
+		}
+	}
+}
+
+func TestOfficialNumericRefreshRejectionsExpireAccount(t *testing.T) {
+	for _, message := range []string{
+		"CheckWXToken wx refresh return error 42007 | 42007",
+		"CheckWXToken wx refresh return error 42002 | 42002",
+		"CheckWXToken wx refresh return error 40030 | 40030",
+	} {
+		err := &protocol.RefreshRejectedError{Code: -109, Message: message}
+		if !definitiveCredentialFailure(err) {
+			t.Errorf("known WeChat rejection left account alive: %s", message)
+		}
+		if definitiveCredentialFailure(errors.New(message)) {
+			t.Fatal("untyped transport error expired account")
+		}
+	}
+	for _, message := range []string{"error 142007 | 142007", "error 420070 | 420070", "access_token expired 42001", "RC_PARAMS_INVALID rid=abc42007def", "RC_PARAMS_INVALID rid: 42007"} {
+		if definitiveCredentialFailure(&protocol.RefreshRejectedError{Code: -109, Message: message}) {
+			t.Errorf("unrecognized rejection expired account: %s", message)
+		}
 	}
 }
 
@@ -369,6 +489,10 @@ func newKeepAliveTestApp(t *testing.T) *App {
 	})
 	if err != nil {
 		t.Fatalf("NewApp() error = %v", err)
+	}
+	// Tests opt in to a check-login result; never reach the real endpoint.
+	app.checkLogin = func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		return protocol.LoginBufferCredentials{}, errors.New("check login is not stubbed in this test")
 	}
 	return app
 }

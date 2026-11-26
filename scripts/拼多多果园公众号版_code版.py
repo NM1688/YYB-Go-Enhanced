@@ -24,6 +24,7 @@ QYWX_TOKEN = __import__("os").getenv("QYWX_TOKEN", "")  # 企业微信机器人 
   7. 品赞代理，业务请求优先代理，失败直连兜底
 
 环境变量：
+  YYB_SERVER       YYB 地址@主账号ID，多行；公众号取码使用 /wx/h5code
   PLUSPLUS_TOKEN    PushPlus token，可选
   QYWX_TOKEN        企业微信机器人 Webhook key，可选（机器人地址 ?key= 后面的值）
   PROXY_API         品赞代理提取 API，可选
@@ -75,6 +76,12 @@ PDD_APP_ID = 33
 API_BASE = "https://api.pinduoduo.com"
 ORCHARD_BASE = "https://mobile.yangkeduo.com"
 MANOR_BASE = ORCHARD_BASE + "/proxy/api/api"
+H5_REDIRECT_URI = (
+    ORCHARD_BASE + "/garden_index_lz_0.html?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1"
+    "&fun_id=wechat_app_home&__wls_rt=1&__wls_lt=1&__wls_fm=b"
+)
+H5_SCOPE = "snsapi_base"
+H5_STATE = "BASE"
 CHECKIN_TYPE = 201811
 MAX_WATER_TIMES = int(os.getenv("PDDGY_MAX_WATER", "20"))
 
@@ -135,7 +142,11 @@ def direct_session() -> requests.Session:
     return session
 
 
+_PROXY_API_DISABLED_REASON = ""
+
+
 def parse_proxy_response(text: Any) -> Dict[str, Any] | None:
+    global _PROXY_API_DISABLED_REASON
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False)
 
@@ -143,41 +154,62 @@ def parse_proxy_response(text: Any) -> Dict[str, Any] | None:
     if not text:
         return None
 
-    try:
-        data = json.loads(text)
-        proxy_obj = None
+    if text.startswith(("{", "[")):
+        try:
+            data = json.loads(text)
+            proxy_obj = None
+            if isinstance(data, dict):
+                raw_data = data.get("data")
+                if isinstance(raw_data, list) and raw_data:
+                    proxy_obj = raw_data[0]
+                elif isinstance(raw_data, dict):
+                    if isinstance(raw_data.get("list"), list) and raw_data["list"]:
+                        proxy_obj = raw_data["list"][0]
+                    elif isinstance(raw_data.get("proxy_list"), list) and raw_data["proxy_list"]:
+                        proxy_obj = raw_data["proxy_list"][0]
+                    else:
+                        proxy_obj = raw_data
+                elif data.get("ip") and data.get("port"):
+                    proxy_obj = data
+                elif isinstance(data.get("result"), dict):
+                    proxy_obj = data["result"]
 
-        if isinstance(data.get("data"), list) and data["data"]:
-            proxy_obj = data["data"][0]
-        elif isinstance(data.get("data"), dict):
-            proxy_obj = data["data"]
-        elif data.get("ip") and data.get("port"):
-            proxy_obj = data
-        elif isinstance(data.get("result"), dict):
-            proxy_obj = data["result"]
+                if isinstance(proxy_obj, str) and ":" in proxy_obj:
+                    text = proxy_obj.strip()
+                    proxy_obj = None
 
-        if proxy_obj:
-            host = proxy_obj.get("ip") or proxy_obj.get("host")
-            port = proxy_obj.get("port")
-            if host and port:
+                if isinstance(proxy_obj, dict):
+                    host = proxy_obj.get("ip") or proxy_obj.get("host")
+                    port = proxy_obj.get("port")
+                    if host and port and str(port).isdigit() and 1 <= int(port) <= 65535:
+                        return {
+                            "host": str(host).strip(),
+                            "port": int(port),
+                            "username": str(proxy_obj.get("user") or proxy_obj.get("username") or proxy_obj.get("account") or ""),
+                            "password": str(proxy_obj.get("pass") or proxy_obj.get("password") or ""),
+                        }
+                msg = str(data.get("message") or data.get("msg") or "").strip()
+                if msg and any(k in msg for k in ("白名单", "业务已关闭", "余额", "套餐", "过期", "禁用", "不存在")):
+                    _PROXY_API_DISABLED_REASON = msg
+            return None
+        except Exception:
+            return None
+
+    if text.startswith("<"):
+        return None
+
+    first_line = text.splitlines()[0].strip()
+    if ":" in first_line:
+        parts = first_line.split(":")
+        if len(parts) >= 2 and parts[0].strip() and parts[1].strip().isdigit():
+            port_num = int(parts[1].strip())
+            if 1 <= port_num <= 65535:
                 return {
-                    "host": str(host),
-                    "port": int(port),
-                    "username": proxy_obj.get("user") or proxy_obj.get("username") or "",
-                    "password": proxy_obj.get("pass") or proxy_obj.get("password") or "",
+                    "host": parts[0].strip(),
+                    "port": port_num,
+                    "username": parts[2].strip() if len(parts) > 2 else "",
+                    "password": parts[3].strip() if len(parts) > 3 else "",
                 }
-    except Exception:
-        pass
-
-    if ":" in text:
-        parts = text.split(":")
-        if len(parts) >= 2:
-            return {
-                "host": parts[0],
-                "port": int(parts[1]),
-                "username": parts[2] if len(parts) > 2 else "",
-                "password": parts[3] if len(parts) > 3 else "",
-            }
 
     return None
 
@@ -230,6 +262,10 @@ def get_valid_proxy(account_name: str) -> Tuple[Dict[str, str] | None, str]:
         print(f"⚠️ [代理] {account_name} 未配置 PROXY_API，使用直连")
         return None, ""
 
+    if _PROXY_API_DISABLED_REASON:
+        print(f"⚠️ [代理] 代理接口暂不可用({_PROXY_API_DISABLED_REASON})，本轮直接直连")
+        return None, ""
+
     print(f"🌐 [代理] {account_name} 正在获取品赞代理...")
 
     for index in range(1, PROXY_RETRY_TIMES + 1):
@@ -238,6 +274,9 @@ def get_valid_proxy(account_name: str) -> Tuple[Dict[str, str] | None, str]:
             proxy_info = parse_proxy_response(response.text)
 
             if not proxy_info:
+                if _PROXY_API_DISABLED_REASON:
+                    print(f"⚠️ [代理] 代理接口返回限制({_PROXY_API_DISABLED_REASON})，切换直连")
+                    return None, ""
                 print(f"⚠️ [代理] 第 {index} 次代理解析失败")
                 continue
 
@@ -426,8 +465,7 @@ class AccountSession:
         print("🔐 [登录] 使用 code 静默登录(公众号版)")
         response = request_with_proxy(
             "GET",
-            f"https://mobile.yangkeduo.com/garden_index_lz_0.html?_pdd_fs=1&_pdd_tc=676666&_pdd_sbs=1"
-            f"&fun_id=wechat_app_home&__wls_rt=1&__wls_lt=1&__wls_fm=b&code={quote(code)}&state=BASE",
+            f"{H5_REDIRECT_URI}&code={quote(code)}&state={quote(H5_STATE)}",
             headers={
                 "Content-Type": "application/json;charset=UTF-8",
                 "User-Agent": USER_AGENT,
@@ -451,7 +489,7 @@ class AccountSession:
         uin = cookie_value("pdd_user_uin")
         acid = ""
         if not uid or not access_token:
-            raise RuntimeError(f"登录未返回 uid/access_token(Set-Cookie): {set_cookie_str[:200] or '无'}")
+            raise RuntimeError("登录未返回 uid/access_token（不输出响应 Cookie）")
 
         parts = [f"PDDAccessToken={access_token}", f"pdd_user_id={uid}"]
         if uin:
@@ -466,7 +504,7 @@ class AccountSession:
         cache = load_token_cache()
         cache[self.server] = {"cookieStr": self.cookie_str, "uid": uid, "updateTime": datetime.now().isoformat()}
         save_token_cache(cache)
-        print(f"✅ [登录] 登录成功 uid={uid}")
+        print("✅ [登录] 登录成功")
 
     def manor_post(self, api_path: str, body: Dict[str, Any] | None,
                    proxies: Dict[str, str] | None) -> Dict[str, Any]:
@@ -794,11 +832,15 @@ def _yyb_find_code(value):
 
 
 def _yyb_code(server, *args, **kwargs):
-    body = _yyb_json_request(server, "/wxapp/getCode", _yyb_appid(args, kwargs))
-    code = _yyb_find_code(body)
-    if not code:
-        raise RuntimeError(str(body.get("msg") or body.get("message") or "YYB 未返回 wx.login code"))
-    return str(code)
+    body = _yyb_json_request(server, "/wx/h5code", _yyb_appid(args, kwargs), {
+        "payload": {"redirect_uri": H5_REDIRECT_URI, "scope": H5_SCOPE, "state": H5_STATE},
+    })
+    result = (body.get("data") or {}).get("result") or {}
+    code = result.get("code")
+    if (not isinstance(code, str) or code in ("", "null", "invalid")
+            or result.get("state") != H5_STATE or result.get("redirect_uri") != H5_REDIRECT_URI):
+        raise RuntimeError("YYB 未返回与果园回调匹配的 H5 OAuth code；不会改走小程序取码")
+    return code
 
 
 def _yyb_phone(server, *args, **kwargs):
@@ -817,11 +859,7 @@ def get_code(server, *args, **kwargs):
     if "@" in str(server):
         phone_code = kwargs.get("phone_code") is True or (args and args[0] is True)
         if phone_code:
-            body = _yyb_phone(server)
-            code = _yyb_find_code(body)
-            if not code:
-                raise RuntimeError("YYB 未返回手机号授权 code")
-            return str(code)
+            raise RuntimeError("公众号版使用 H5 授权，不支持小程序手机号取码")
         return _yyb_code(server, *args, **kwargs)
     return _yyb_original_get_code(server, *args, **kwargs)
 

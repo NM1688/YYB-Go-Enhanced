@@ -40,8 +40,8 @@ func normalizeLoginProduct(product string) (string, error) {
 	if product == "" {
 		return loginProductAppStore, nil
 	}
-	if product != loginProductAppStore {
-		return "", fmt.Errorf("登录产品 %q 尚未完成凭据兑换验证，目前仅支持 appstore", product)
+	if !qr.IsScanChannel(product) {
+		return "", fmt.Errorf("不支持的扫码渠道 %q", product)
 	}
 	return product, nil
 }
@@ -53,8 +53,16 @@ type qrLoginSession struct {
 	ProxyIn   accountProxyIn
 	// Optional one-time account-link binding. Zero means a normal console QR.
 	AccountLinkID   int64
+	AccountLinkHash string
 	AccountLinkMode string
 	BaseAccountID   int64
+	SwitchConfirmed bool
+	// A successful multi-channel link confirmation can be retried after a lost response.
+	LinkSavedAccount *store.AccountPublic
+	// DeferPanelSync postpones the automation panel sync after the scan is
+	// confirmed. A multi-channel scan is bound into one fleet by the console right
+	// after each confirmation, and the panel lists a fleet by its primary only.
+	DeferPanelSync bool
 	// Keep the freshly fetched image in memory so the image endpoint does not
 	// depend on the QR cache directory being writable in a container.
 	ImageBytes []byte

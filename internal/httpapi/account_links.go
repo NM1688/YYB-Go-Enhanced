@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"yyb_go/internal/eventlog"
 	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
 )
@@ -140,9 +141,12 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Kind       string `json:"kind"`
-		Ref        string `json:"ref"`
-		TTLSeconds int64  `json:"ttl_seconds"`
+		Kind              string `json:"kind"`
+		Ref               string `json:"ref"`
+		TTLSeconds        int64  `json:"ttl_seconds"`
+		Product           string `json:"product"`
+		ConfirmSwitch     bool   `json:"confirm_switch"`
+		AllowMultiChannel bool   `json:"allow_multi_channel"`
 	}
 	if err := decodeOptionalJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -168,6 +172,19 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	product := body.Product
+	if product == "" && body.Kind == accountLinkKindUpdate {
+		product = account.Public().ScanProduct
+	}
+	product, err := a.scanProduct(r, product)
+	if err != nil {
+		writeError(w, 422, err.Error())
+		return
+	}
+	if !body.AllowMultiChannel && body.Kind == accountLinkKindUpdate && product != account.Public().ScanProduct && !body.ConfirmSwitch {
+		writeError(w, 422, "请确认切换渠道：将保留账号 ID，并替换 OpenID、凭据和会话")
+		return
+	}
 	var ownerUserID *int64
 	if a.auth != nil {
 		user := a.browserUser(r)
@@ -180,6 +197,14 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 	expectedOpenID := ""
 	if body.Kind == accountLinkKindUpdate {
 		expectedOpenID = account.OpenID
+	}
+	var primaryID *int64
+	if body.AllowMultiChannel && body.Kind == accountLinkKindUpdate {
+		id := account.ID
+		if account.FleetPrimaryID != nil {
+			id = *account.FleetPrimaryID
+		}
+		primaryID = &id
 	}
 	// Serialize the check and INSERT. Without this guard two browser clicks (or
 	// two clients racing) could both observe an empty set and create duplicate
@@ -220,18 +245,20 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	link, err := a.db.CreateAccountLinkWithCiphertext(r.Context(), tokenHash, a.encryptAccountLinkToken(rawToken), body.Kind, account.ID, ownerUserID, expectedOpenID, time.Now().Add(time.Duration(body.TTLSeconds)*time.Second).Unix())
+	link, err := a.db.CreateAccountLinkWithChannels(r.Context(), tokenHash, a.encryptAccountLinkToken(rawToken), body.Kind, account.ID, ownerUserID, expectedOpenID, time.Now().Add(time.Duration(body.TTLSeconds)*time.Second).Unix(), product, body.ConfirmSwitch && !body.AllowMultiChannel, body.AllowMultiChannel, primaryID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"kind":           link.Kind,
-		"url":            a.accountLinkURL(r, rawToken),
-		"expires_at":     link.ExpiresAt,
-		"one_time":       true,
-		"existing":       existing,
-		"existing_count": len(existing),
+		"kind":                link.Kind,
+		"product":             product,
+		"url":                 a.accountLinkURL(r, rawToken),
+		"expires_at":          link.ExpiresAt,
+		"one_time":            true,
+		"allow_multi_channel": link.AllowMultiChannel,
+		"existing":            existing,
+		"existing_count":      len(existing),
 	})
 }
 
@@ -285,7 +312,8 @@ func (a *App) decryptAccountLinkToken(value string) (string, error) {
 }
 
 func (a *App) accountLinkManagementJSON(r *http.Request, item store.AccountLinkRecord) map[string]any {
-	entry := map[string]any{"id": item.ID, "kind": item.Kind, "account_id": item.AccountID, "owner_user_id": item.OwnerUserID, "expires_at": item.ExpiresAt, "created_at": item.CreatedAt, "status": item.Status, "used_at": item.UsedAt, "revoked_at": item.RevokedAt, "url": ""}
+	entry := map[string]any{"id": item.ID, "kind": item.Kind, "account_id": item.AccountID, "owner_user_id": item.OwnerUserID, "expires_at": item.ExpiresAt, "created_at": item.CreatedAt, "status": item.Status, "used_at": item.UsedAt, "revoked_at": item.RevokedAt, "url": "", "product": item.TargetProduct}
+	entry["allow_multi_channel"] = item.AllowMultiChannel
 	if item.TokenCiphertext != "" {
 		if token, err := a.decryptAccountLinkToken(item.TokenCiphertext); err == nil && validAccountLinkToken(token) {
 			entry["url"] = a.accountLinkURL(r, token)
@@ -429,6 +457,8 @@ func validPublicHost(host string) bool {
 }
 
 func (a *App) handleAccountLinkPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -453,6 +483,8 @@ func (a *App) handleAccountLinkPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAccountLink(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	path := strings.TrimPrefix(r.URL.Path, "/account-link/")
 	parts := strings.Split(path, "/")
 	if len(parts) < 2 || parts[0] == "" {
@@ -469,17 +501,50 @@ func (a *App) handleAccountLink(w http.ResponseWriter, r *http.Request) {
 		a.handleAccountLinkQRCreate(w, r, link)
 		return
 	}
+	if parts[1] == "finish" && len(parts) == 2 {
+		a.finishMultiAccountLink(w, r, token)
+		return
+	}
+	if parts[1] == "meta" && len(parts) == 2 && r.Method == http.MethodGet {
+		base, err := a.db.GetAccount(r.Context(), link.AccountID)
+		if err != nil {
+			writeError(w, 410, "基础账号已不存在")
+			return
+		}
+		product, err := a.linkScanProduct(r.Context(), link, base, "")
+		if err != nil {
+			writeError(w, 500, "读取扫码渠道失败")
+			return
+		}
+		scans, err := a.db.AccountLinkScans(r.Context(), link.ID)
+		if err != nil {
+			writeError(w, 500, "读取授权进度失败")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"product": product, "source_product": base.Public().ScanProduct, "switch_confirmed": link.SwitchConfirmed, "locked": false, "kind": link.Kind, "target": firstAccountLabel(base.Remark, base.Nickname), "account_id": base.ID, "expires_at": link.ExpiresAt, "allow_multi_channel": link.AllowMultiChannel, "completed_channels": scans})
+		return
+	}
 	if len(parts) != 4 || parts[1] != "qr" {
 		writeError(w, http.StatusNotFound, "account link route not found")
 		return
 	}
 	sessionID, action := parts[2], parts[3]
 	login := a.getQRSession(sessionID)
-	if login == nil || login.AccountLinkID != link.ID {
+	if login == nil || login.AccountLinkID != link.ID || login.AccountLinkHash != link.TokenHash {
 		writeError(w, http.StatusNotFound, "二维码会话不存在或不属于此链接")
 		return
 	}
 	switch action {
+	case "cancel":
+		if r.Method != http.MethodPost {
+			writeError(w, 405, "method not allowed")
+			return
+		}
+		login.mu.Lock()
+		login.cancelled = true
+		login.mu.Unlock()
+		a.dropQRSession(sessionID)
+		writeJSON(w, 200, map[string]any{"cancelled": true})
 	case "image":
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -491,6 +556,13 @@ func (a *App) handleAccountLink(w http.ResponseWriter, r *http.Request) {
 	case "poll":
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		login.mu.Lock()
+		saved := login.LinkSavedAccount
+		login.mu.Unlock()
+		if saved != nil {
+			writeJSON(w, 200, map[string]any{"status": "authorized"})
 			return
 		}
 		result, err := login.Client.PollQRCode(r.Context(), login.Session)
@@ -523,6 +595,26 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusGone, "基础账号已不存在")
 		return
 	}
+	var body struct {
+		Product       string `json:"product"`
+		ConfirmSwitch bool   `json:"confirm_switch"`
+	}
+	if err := decodeOptionalJSON(r, &body); err != nil {
+		writeError(w, 400, "请求格式错误")
+		return
+	}
+	product, err := a.linkScanProduct(r.Context(), link, base, body.Product)
+	if err != nil {
+		writeError(w, 422, err.Error())
+		return
+	}
+	switching := !link.AllowMultiChannel && link.Kind == accountLinkKindUpdate && product != base.Public().ScanProduct
+	confirmed := body.ConfirmSwitch || (link.SwitchConfirmed && link.TargetProduct == product)
+	if switching && !confirmed {
+		writeError(w, 422, "请先确认切换渠道后再生成二维码")
+		return
+	}
+	a.pruneQR()
 	proxyValue, fallbackDirect, err := a.resolveAccountProxy(r.Context(), base.ID)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "解析账号代理失败："+err.Error())
@@ -536,7 +628,7 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	img, err := client.GetQRCodeImage(r.Context())
+	img, err := client.GetQRCodeImageForProduct(r.Context(), product)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -545,11 +637,14 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 	a.qrSessions[img.Session.ID] = &qrLoginSession{
 		Session: img.Session, Client: client, ImageBytes: append([]byte(nil), img.ImageBytes...),
 		AccountLinkID: link.ID, AccountLinkMode: link.Kind, BaseAccountID: link.AccountID,
+		AccountLinkHash: link.TokenHash,
+		SwitchConfirmed: switching && confirmed,
 	}
 	a.mu.Unlock()
 	path := a.resources.qrPath(img.Session.ID)
 	_ = os.WriteFile(path, img.ImageBytes, 0o644)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"product":    product,
 		"session_id": img.Session.ID, "status": img.Session.Status,
 		"image_url":       "/account-link/" + tokenForLinkPath(r.URL.Path) + "/qr/" + img.Session.ID + "/image",
 		"expires_in":      int64(a.cfg.QRSessionTTL.Seconds()),
@@ -557,6 +652,30 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 		"link_expires_at": link.ExpiresAt,
 		"mode":            link.Kind,
 	})
+}
+
+func (a *App) linkScanProduct(ctx context.Context, link *store.AccountLink, base *store.WechatAccount, explicit string) (string, error) {
+	if explicit != "" {
+		return normalizeLoginProduct(explicit)
+	}
+	if link.TargetProduct != "" {
+		return normalizeLoginProduct(link.TargetProduct)
+	}
+	if link.Kind == accountLinkKindUpdate {
+		return base.Public().ScanProduct, nil
+	}
+	var owner int64
+	if link.OwnerUserID != nil {
+		owner = *link.OwnerUserID
+	}
+	global, personal, err := a.scanDefaults(ctx, owner)
+	if err != nil {
+		return "", err
+	}
+	if personal != "" {
+		return personal, nil
+	}
+	return global, nil
 }
 
 func tokenForLinkPath(path string) string {
@@ -568,6 +687,10 @@ func tokenForLinkPath(path string) string {
 }
 
 func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token string, link *store.AccountLink, sessionID string, login *qrLoginSession) {
+	if link.AllowMultiChannel {
+		a.confirmMultiAccountLinkQR(w, r, token, login)
+		return
+	}
 	result, err := a.getLoginBufferWithRetry(r.Context(), login)
 	if err != nil {
 		writeError(w, http.StatusConflict, "buffer not ready: "+err.Error())
@@ -589,10 +712,15 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 		writeError(w, http.StatusGone, "账号授权链接已失效或已使用")
 		return
 	}
-	if link.Kind == accountLinkKindUpdate && result.Credentials.OpenID != link.ExpectedOpenID {
+	if link.Kind == accountLinkKindUpdate && !login.SwitchConfirmed && result.Credentials.OpenID != link.ExpectedOpenID {
 		// Keep the QR session and one-time link alive: the operator may have
 		// opened the link on another phone or scanned with the wrong account.
 		writeError(w, http.StatusConflict, "请使用目标账号扫码：该链接仅限指定账号更新，当前账号未被修改")
+		return
+	}
+	product, err := normalizeLoginProduct(result.Credentials.Provider)
+	if err != nil || product != login.Session.Product {
+		writeError(w, 409, "授权渠道与二维码不一致，请重新生成二维码")
 		return
 	}
 	if link.Kind == accountLinkKindAdd {
@@ -610,6 +738,59 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 	var userInfo map[string]any
 	if ui, err := login.Client.LoginBuffers().FetchUserInfo(r.Context(), result.Credentials); err == nil {
 		userInfo = ui
+	}
+	if link.Kind == accountLinkKindUpdate {
+		before, err := a.db.GetAccount(r.Context(), link.AccountID)
+		if err != nil {
+			writeError(w, 410, "目标账号已不存在")
+			return
+		}
+		if before.OpenID != link.ExpectedOpenID {
+			writeError(w, 410, "账号授权已更新，请重新生成链接")
+			return
+		}
+		if login.SwitchConfirmed && login.Session.Product == before.Public().ScanProduct {
+			writeError(w, 409, "账号渠道已变化，请重新生成二维码")
+			return
+		}
+		// Share the lock with keepalive. Its CAS also rejects any older snapshot.
+		lock := a.refreshLockFor(before.ID)
+		select {
+		case lock <- struct{}{}:
+		case <-r.Context().Done():
+			return
+		}
+		nick := pickNickname(userInfo, result.Credentials.Nickname)
+		avatar := a.resolveAvatar(r.Context(), result.Credentials.OpenID, userInfo)
+		acc, err := a.db.UpdateAccountFromLink(r.Context(), link, result.Credentials.OpenID, result.LoginBuffer, stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, result.Credentials.ToMapForScan())
+		<-lock
+		if errors.Is(err, store.ErrAccountIdentityConflict) {
+			writeError(w, 409, "该渠道身份已属于其他账号，请先处理重复账号；原账号未修改")
+			return
+		}
+		if errors.Is(err, store.ErrAccountLinkChanged) {
+			writeError(w, 410, "授权链接已消费或目标账号已更新")
+			return
+		}
+		if err != nil {
+			writeError(w, 500, "保存账号更新失败")
+			return
+		}
+		a.invalidateProxyLease(acc.ID)
+		a.clearKeepAliveRetry(acc.ID)
+		a.circuit.forget(acc.ID)
+		a.events.Emit("account.scanned", eventlog.ForAccount(acc))
+		dropAfterConfirm = true
+		if err := a.activateScannedAccount(r.Context(), acc); err != nil {
+			writeProtocolCallError(w, err)
+			return
+		}
+		warning := a.syncUpdatedAccountReferences(acc)
+		writeJSON(w, 200, struct {
+			store.AccountPublic
+			Warning string `json:"warning,omitempty"`
+		}{acc.Public(), warning})
+		return
 	}
 	consumed, err := a.db.ConsumeAccountLink(r.Context(), link.ID)
 	if err != nil {
@@ -644,6 +825,11 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 			return
 		}
 	}
+	dropAfterConfirm = true
+	if err := a.activateScannedAccount(r.Context(), acc); err != nil {
+		writeProtocolCallError(w, err)
+		return
+	}
 	a.autoSyncAfterScan(acc)
 	// The link is one-time. Keep the used marker only long enough to win the
 	// atomic race above, then remove the row and release its management ID.
@@ -652,7 +838,6 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 		// the periodic cleanup pass if a transient delete error occurs.
 		log.Printf("account-links: delete consumed link id=%d: %v", link.ID, err)
 	}
-	dropAfterConfirm = true
 	writeJSON(w, http.StatusOK, acc.Public())
 }
 
