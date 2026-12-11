@@ -324,7 +324,7 @@ curl -X POST http://yyb-go:8000/wxapp/getCode \
 > **公众号 / H5 网页授权严禁调用 `/wxapp/getCode`**：将网站或公众号 AppID 传入小程序取码接口不仅拿不到 code，对照实验中还曾导致账号授权失效。请务必改用 `POST /wx/h5code`（兼容入口 `/wxapp/getH5Code`）或自动换码 `POST /wx/oauth`，具体参数见 [公众号网页授权 code](docs/h5-oauth-code.md)。
 
 - 配置 `YYB_PROTOCOL_TOKEN` 后，所有 `/wx/*` 与 `/wxapp/*` 接口（v0.2.34 起包括资料查询在内全入口统一校验）均需携带 `Authorization: Bearer <token>`。
-- 服务运行期间访问 `/docs` 可打开内置 OpenAPI 调试页面，`/openapi.json` 为标准机器可读定义；控制台「接口测试 → 协议令牌」输入的令牌仅保存在当前浏览器页面内存中，不影响青龙配置。
+- 登录控制台后可通过 `/docs` 打开 Swagger，或通过 `/openapi.json` 导出接口定义。未登录或未启用网页登录时，文档入口返回 404。控制台「接口测试 → 协议令牌」输入的令牌仅保存在当前浏览器页面内存中。
 - 完整接口清单与 `operateWxData` 参数边界见 [协议接口说明](docs/protocol-api.md)。
 
 ---
@@ -347,7 +347,7 @@ Docker Compose 读取同级 `.env`；原生二进制读取程序旁的 `.env`。
 | `YYB_ACCOUNT_LINK_KEY` | 默认空。短链接历史 URL 加密密钥；正式环境请固定配置勿随意更换 |
 | `PANEL_TYPE` | 默认 `qinglong`。对接面板类型：`qinglong`、`daidai`、`arcadia` |
 | `YYB_QINGLONG_SERVER` | 默认 `yyb-go:8000`。面板内脚本回连 YYB Go 的默认地址 |
-| `YYB_QINGLONG_REPO` | 默认 `SuperNaiBA_YYB-GO-Script,525815266_YYB-Go-Enhanced/scripts`。账号运行管理扫描的脚本目录（逗号分隔） |
+| `YYB_QINGLONG_REPO` | 默认 `SuperNaiBA_YYB-GO-Script,525815266_YYB-Go-Enhanced/scripts,525815266_YYB-Go-Enhanced_main/scripts`。账号运行管理扫描的脚本目录（逗号分隔） |
 | `YYB_QINGLONG_REF_MODE` | 默认 `id`。写入 `YYB_SERVER` 的账号引用形式：`id` 或 `openid` |
 
 <details>

@@ -137,6 +137,7 @@ type App struct {
 	exchangeAuthCode   func(context.Context, string) (protocol.LoginBufferResult, error)
 	fetchUserInfo      func(context.Context, protocol.LoginBufferCredentials) (map[string]any, error)
 	prepareScanSession func(context.Context, *store.WechatAccount, string, bool) error
+	renewNativeSession func(context.Context, *store.WechatAccount, string, time.Duration, time.Duration, bool) (bool, error)
 	qinglong           *qingLongClient
 	auth               *auth.Store
 	notifier           *offlineNotifier
@@ -200,9 +201,13 @@ func NewApp(cfg Config) (*App, error) {
 	case cfg.NotifyChannel == "" || cfg.NotifyChannel == "none":
 		cfg.NotifyChannel = ""
 	case !validPushChannel(cfg.NotifyChannel):
-		return nil, errors.New("YYB_NOTIFY_CHANNEL must be serverchan, pushplus or qywx")
+		return nil, errors.New("YYB_NOTIFY_CHANNEL must be serverchan, pushplus, qywx or webhook")
 	case cfg.NotifyToken == "":
 		return nil, errors.New("YYB_NOTIFY_TOKEN is required when YYB_NOTIFY_CHANNEL is set")
+	case cfg.NotifyChannel == "webhook":
+		if _, err := validateWebhookURL(cfg.NotifyToken); err != nil {
+			return nil, errors.New("YYB_NOTIFY_TOKEN must be a valid http:// or https:// URL when YYB_NOTIFY_CHANNEL is webhook")
+		}
 	}
 	if cfg.ResourceRoot == "" {
 		cfg.ResourceRoot = filepath.Join(".", "resource")
@@ -235,7 +240,7 @@ func NewApp(cfg Config) (*App, error) {
 		return nil, errors.New("YYB_QINGLONG_SERVER_ENV must be a valid environment variable name")
 	}
 	if cfg.QingLongRepo == "" {
-		cfg.QingLongRepo = "SuperNaiBA_YYB-GO-Script,525815266_YYB-Go-Enhanced/scripts"
+		cfg.QingLongRepo = defaultQingLongRepo
 	}
 	if cfg.SessionDuration <= 0 {
 		cfg.SessionDuration = 7 * 24 * time.Hour
@@ -411,7 +416,7 @@ func (a *App) Handler() http.Handler {
 	}
 
 	router := gin.New()
-	router.Use(a.logRequests(), gin.Logger(), gin.Recovery())
+	router.Use(a.logRequests(), accessLogger(), gin.Recovery())
 
 	router.Any("/login", gin.WrapF(a.handleLogin))
 	router.Any("/register", gin.WrapF(a.handleRegister))
@@ -456,7 +461,16 @@ func (a *App) Handler() http.Handler {
 	protocolRoutes.Any("/wx/mpgeta8key", gin.WrapF(a.handleWXMPGetA8Key))
 	protocolRoutes.Any("/wx/appmsgext", gin.WrapF(a.handleWXAppMsgExt))
 	protocolRoutes.Any("/wx/appmsglike", gin.WrapF(a.handleWXAppMsgLike))
-	router.Any("/openapi.json", gin.WrapF(a.handleOpenAPI))
+	docRoutes := router.Group("", a.requireDocumentationSession())
+	docRoutes.Any("/openapi.json", gin.WrapF(a.handleOpenAPI))
+	// Match the trailing slash explicitly so Gin cannot redirect before auth.
+	docRoutes.Any("/openapi.json/", func(c *gin.Context) {
+		writeError(c.Writer, http.StatusNotFound, "not found")
+	})
+	docRoutes.Any("/docs", func(c *gin.Context) {
+		c.Redirect(http.StatusFound, "/docs/index.html")
+	})
+	docRoutes.Any("/docs/*path", gin.WrapF(a.handleDocs))
 	router.GET("/integration/module-manifest.json", gin.WrapF(a.handleIntegrationManifest))
 	router.GET("/integration/accounts", gin.WrapF(a.handleIntegrationAccounts))
 	router.GET("/integration/accounts/proxy", gin.WrapF(a.handleIntegrationAccountProxy))
@@ -500,10 +514,6 @@ func (a *App) Handler() http.Handler {
 	router.Any("/scan", gin.WrapF(a.handleScan))
 	router.Any("/proxies", gin.WrapF(a.handleProxiesPage))
 	router.Any("/runs", gin.WrapF(a.handleRuns))
-	router.Any("/docs", func(c *gin.Context) {
-		c.Redirect(http.StatusMovedPermanently, "/docs/index.html")
-	})
-	router.Any("/docs/*path", gin.WrapF(a.handleDocs))
 	router.Any("/qr", gin.WrapF(a.handleQRRoot))
 	router.Any("/qr/*path", gin.WrapF(a.handleQR))
 	router.Any("/quick-login", gin.WrapF(a.handleQuickLoginRoot))
@@ -594,7 +604,7 @@ func (a *App) handleDocs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/docs/" {
-		http.Redirect(w, r, "/docs/index.html", http.StatusMovedPermanently)
+		http.Redirect(w, r, "/docs/index.html", http.StatusFound)
 		return
 	}
 	swaggerDocsHandler.ServeHTTP(w, r)
@@ -639,6 +649,12 @@ func (a *App) handleQRRoot(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if normalizedBody.ScanOnly && normalizedBody.ProviderProfileID != nil && normalizedBody.RegionCity != "" {
+		if err := a.verifyRegionalScanExit(ctx, resolvedProxy, normalizedBody); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
 	}
 	img, err := client.GetQRCodeImageForProduct(ctx, product)
 	if err != nil {
@@ -782,7 +798,7 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, err.Error())
 			return
 		}
-		acc, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo)
+		acc, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo, login.ProxyIn.ScanOnly)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1463,13 +1479,17 @@ func (a *App) serveAvatar(w http.ResponseWriter, r *http.Request, acc *store.Wec
 	writeError(w, http.StatusNotFound, "no avatar")
 }
 
-func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds protocol.LoginBufferCredentials, userInfo map[string]any) (*store.WechatAccount, error) {
+func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds protocol.LoginBufferCredentials, userInfo map[string]any, scanOnly ...bool) (*store.WechatAccount, error) {
 	openid := creds.OpenID
 	nick := pickNickname(userInfo, creds.Nickname)
 	avatar := a.resolveAvatar(ctx, openid, userInfo)
 	status := "alive"
-	acc, err := a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status)
+	acc, err := a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status, scanOnly...)
 	if err == nil {
+		if len(scanOnly) > 0 && scanOnly[0] {
+			a.invalidateProxyLease(acc.ID)
+			a.clearKeepAliveRetry(acc.ID)
+		}
 		// A new authorization starts with a clean breaker.
 		a.circuit.forget(acc.ID)
 		a.clearFleetMemberPenalty(acc.ID)
@@ -1596,7 +1616,10 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		return nil, store.ErrAccountAuthorizationChanged
 	}
 	if acc.SessionOnly() {
-		if errors.Is(callErr, protocol.ErrCachedSessionUnavailable) {
+		var aaRejected *protocol.AutoAuthRejectedError
+		nativeExpired := errors.Is(callErr, protocol.ErrCachedSessionUnavailable) ||
+			(errors.As(callErr, &aaRejected) && aaRejected.Stage == "business" && aaRejected.Code == -13 && !a.pool.HasReusableSession(ctx, acc.ID, proxyValue))
+		if nativeExpired {
 			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, "expired")
 			if err != nil {
 				return nil, err
@@ -1611,6 +1634,20 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		return nil, callErr
 	}
 	if protocol.ProviderOf(acc) == "ldplayer" {
+		var aaRejected *protocol.AutoAuthRejectedError
+		nativeExhausted := errors.Is(callErr, protocol.ErrCachedSessionUnavailable) ||
+			(errors.As(callErr, &aaRejected) && aaRejected.Stage == "business" && aaRejected.Code == -13 && !a.pool.HasReusableSession(ctx, acc.ID, proxyValue))
+		if nativeExhausted {
+			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, "expired")
+			if err != nil {
+				return nil, err
+			}
+			if !applied {
+				return nil, store.ErrAccountAuthorizationChanged
+			}
+			a.notifyOffline(acc, "expired", callErr)
+			return nil, accountExpiredError{accountID: acc.ID, openid: acc.OpenID, cause: callErr}
+		}
 		var ticket *protocol.ManualAuthRejectedError
 		if errors.As(callErr, &ticket) && ticket.Code == -10 {
 			// There is no verified ticket reissue endpoint for LDPlayer. Do not
@@ -1631,6 +1668,28 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		}
 	}
 	if op == eventlog.OpH5Code {
+		// Before any H5 authorization request has been sent, a stale saved
+		// login_buffer returning ManualAuth -10 can safely fetch one fresh
+		// login_buffer without rotating OAuth credentials (#178). Once an H5
+		// attempt has started (H5AuthorizationAttemptError), never replay.
+		var h5Attempt *protocol.H5AuthorizationAttemptError
+		var manualRejected *protocol.ManualAuthRejectedError
+		if ctx.Err() == nil && !errors.As(callErr, &h5Attempt) && errors.As(callErr, &manualRejected) && manualRejected.Code == -10 {
+			if !a.pool.AllowLogin(acc.ID, protocol.ProviderOf(acc)) {
+				return nil, errors.Join(callErr, errLoginBudget)
+			}
+			buffer, bufferErr := a.fetchAccountLoginBuffer(ctx, acc)
+			if bufferErr != nil {
+				return nil, errors.Join(callErr, fmt.Errorf("fetch fresh login buffer: %w", bufferErr))
+			}
+			fresh := *acc
+			fresh.LoginBuffer = buffer
+			result, retryErr := call(ctx, &fresh, appID, payload, proxyValue, fallbackDirect)
+			if retryErr != nil {
+				return nil, errors.Join(callErr, fmt.Errorf("retry with fresh login buffer: %w", retryErr))
+			}
+			return result, nil
+		}
 		// An H5 authorization confirmation can issue a one-time code, so a
 		// failed request is never replayed after a forced refresh and never
 		// touches the account's credentials: whatever happened upstream is

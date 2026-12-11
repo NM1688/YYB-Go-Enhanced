@@ -19,6 +19,12 @@ import (
 
 var validScriptKey = regexp.MustCompile(`^[\p{L}\p{N}_+./-]+\.(?:js|py)$`)
 
+const (
+	enhancedLegacyScriptsRoot = "525815266_YYB-Go-Enhanced/scripts"
+	enhancedMainScriptsRoot   = "525815266_YYB-Go-Enhanced_main/scripts"
+	defaultQingLongRepo       = "SuperNaiBA_YYB-GO-Script," + enhancedLegacyScriptsRoot + "," + enhancedMainScriptsRoot
+)
+
 type scriptSource struct {
 	Key      string
 	Name     string
@@ -489,7 +495,7 @@ func (a *App) handleQingLongPush(w http.ResponseWriter, r *http.Request) {
 		}
 		setting, err := a.savePushSetting(r.Context(), acc, body)
 		if err != nil {
-			if errors.Is(err, errPushTokenRequired) {
+			if errors.Is(err, errPushTokenRequired) || errors.Is(err, errInvalidWebhookURL) || errors.Is(err, errUnsupportedPushChannel) {
 				writeError(w, http.StatusBadRequest, err.Error())
 			} else {
 				writeError(w, http.StatusBadGateway, err.Error())
@@ -517,20 +523,28 @@ func (a *App) scriptCatalog(ctx context.Context) ([]scriptSource, map[int64]qing
 	}
 	byKey := make(map[string]scriptSource)
 	byID := make(map[int64]qingLongCron)
+	repoOrder := make(map[string]int, len(repos))
+	for i, repo := range repos {
+		repoOrder[repo] = i
+	}
 
 	var crons []qingLongCron
-	for _, repo := range repos {
-		list, err := a.qinglong.listCrons(ctx, repo)
-		if err == nil && len(list) > 0 {
-			crons = append(crons, list...)
+	if a.qinglong.getPanelType() != PanelTypeQingLong {
+		// Other panels may paginate their unfiltered task lists.
+		for _, repo := range repos {
+			list, err := a.qinglong.listCrons(ctx, repo)
+			if err == nil {
+				crons = append(crons, list...)
+			}
 		}
 	}
+	// QingLong returns an unpaginated list when no page or size is supplied.
+	// Match task paths locally to keep source discovery and managed IDs complete.
 	if len(crons) == 0 {
-		list, err := a.qinglong.listCrons(ctx, "")
+		crons, err = a.qinglong.listCrons(ctx, "")
 		if err != nil {
 			return nil, nil, err
 		}
-		crons = list
 	}
 
 	for _, cron := range crons {
@@ -539,7 +553,7 @@ func (a *App) scriptCatalog(ctx context.Context) ([]scriptSource, map[int64]qing
 		if !ok {
 			continue
 		}
-		if _, exists := byKey[key]; !exists {
+		if current, exists := byKey[key]; !exists || repoOrder[repo] < repoOrder[current.TaskRoot] {
 			byKey[key] = scriptSource{Key: key, Name: cron.Name, Schedule: cron.getSchedule(), TaskRoot: repo, Cron: cron}
 		}
 	}
@@ -712,6 +726,7 @@ func (a *App) accountTaskSpec(ctx context.Context, accountID int64, taskRoot, sc
 		return "", "", fmt.Errorf("YYB_QINGLONG_REPO 格式不合法")
 	}
 	pushKey, pushPlusToken, pushPlusTopic, qywxKey := "''", "''", "''", "''"
+	webhookURL, webhookMethod, webhookContentType, webhookBody := "''", "''", "''", "''"
 	switch setting.Channel {
 	case "serverchan":
 		pushKey = envReference(setting.TokenEnvName)
@@ -722,11 +737,16 @@ func (a *App) accountTaskSpec(ctx context.Context, accountID int64, taskRoot, sc
 		}
 	case "qywx":
 		qywxKey = envReference(setting.TokenEnvName)
+	case "webhook":
+		webhookURL = envReference(setting.TokenEnvName)
+		webhookMethod = "'POST'"
+		webhookContentType = "'application/json'"
+		webhookBody = `'{"title":"$title","content":"$content"}'`
 	}
 	command := fmt.Sprintf("task %s/%s", taskRoot, scriptKey)
 	taskBefore := fmt.Sprintf(
-		"export %s='%s@%d'; export PUSH_KEY=%s; export PUSH_PLUS_TOKEN=%s; export PUSH_PLUS_USER=%s; export QYWX_KEY=%s",
-		envName, serverAddr, accountID, pushKey, pushPlusToken, pushPlusTopic, qywxKey,
+		"export %s='%s@%d'; export PUSH_KEY=%s; export PUSH_PLUS_TOKEN=%s; export PUSH_PLUS_USER=%s; export QYWX_KEY=%s; export WEBHOOK_URL=%s; export WEBHOOK_METHOD=%s; export WEBHOOK_CONTENT_TYPE=%s; export WEBHOOK_BODY=%s",
+		envName, serverAddr, accountID, pushKey, pushPlusToken, pushPlusTopic, qywxKey, webhookURL, webhookMethod, webhookContentType, webhookBody,
 	)
 	return command, taskBefore, nil
 }
@@ -754,6 +774,11 @@ func qingLongRepoRoots(raw string) ([]string, error) {
 	if len(repos) == 0 {
 		return nil, fmt.Errorf("YYB_QINGLONG_REPO 未配置")
 	}
+	if _, legacy := seen[enhancedLegacyScriptsRoot]; legacy {
+		if _, main := seen[enhancedMainScriptsRoot]; !main {
+			repos = append(repos, enhancedMainScriptsRoot)
+		}
+	}
 	return repos, nil
 }
 
@@ -776,7 +801,11 @@ func envReference(name string) string {
 	return `"${` + name + `:-}"`
 }
 
-var errPushTokenRequired = errors.New("首次配置该推送渠道时必须填写 Token 或 Key")
+var (
+	errPushTokenRequired      = errors.New("首次配置该推送渠道时必须填写 Token 或 Key")
+	errInvalidWebhookURL      = errors.New("Webhook 地址必须是有效的 http:// 或 https:// URL")
+	errUnsupportedPushChannel = errors.New("不支持的推送渠道")
+)
 
 func pushEnvNames(accountID int64) map[string][2]string {
 	prefix := "YYB_RUN_ACCOUNT_" + strconv.FormatInt(accountID, 10) + "_"
@@ -784,6 +813,7 @@ func pushEnvNames(accountID int64) map[string][2]string {
 		"serverchan": {prefix + "SERVERCHAN_KEY", ""},
 		"pushplus":   {prefix + "PUSHPLUS_TOKEN", prefix + "PUSHPLUS_TOPIC"},
 		"qywx":       {prefix + "QYWX_KEY", ""},
+		"webhook":    {prefix + "WEBHOOK_URL", ""},
 	}
 }
 
@@ -795,10 +825,10 @@ func (a *App) savePushSetting(ctx context.Context, acc *store.WechatAccount, bod
 	names := pushEnvNames(acc.ID)
 	if channel != "none" {
 		if _, ok := names[channel]; !ok {
-			return nil, fmt.Errorf("不支持的推送渠道")
+			return nil, errUnsupportedPushChannel
 		}
 	}
-	allNames := make([]string, 0, 4)
+	allNames := make([]string, 0, 5)
 	for _, pair := range names {
 		allNames = append(allNames, pair[0])
 		if pair[1] != "" {
@@ -826,6 +856,11 @@ func (a *App) savePushSetting(ctx context.Context, acc *store.WechatAccount, bod
 	token := strings.TrimSpace(body.Token)
 	if token == "" && !configured {
 		return nil, errPushTokenRequired
+	}
+	if channel == "webhook" && token != "" {
+		if _, err := validateWebhookURL(token); err != nil {
+			return nil, errInvalidWebhookURL
+		}
 	}
 	if token != "" {
 		if err := a.qinglong.upsertEnv(ctx, selected[0], token, fmt.Sprintf("YYB Go 账号 %d %s 推送", acc.ID, channel)); err != nil {
